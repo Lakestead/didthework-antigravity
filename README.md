@@ -1,4 +1,4 @@
-# didthework plugin for Claude Code and Codex
+# didthework plugin for Antigravity CLI
 
 This plugin scores your contribution to a document or a code commit you made with Claude Code or Codex, and it attaches a short score line whose link carries the scores, signed by didthework, so anyone can check them in a browser:
 
@@ -67,7 +67,14 @@ What differs from Claude Code:
 
 ## Antigravity CLI
 
-Antigravity CLI (`agy`) does not load Claude Code plugins as they are, so the plugin carries its own manifest (`.antigravity-plugin/plugin.json`) and hooks (`hooks.json` at the plugin root). Install a local checkout with `agy plugin install /path/to/plugin` and remove it with `agy plugin uninstall didthework`. It was tested with `agy` 1.5.25.
+Antigravity CLI (`agy`) does not load Claude Code plugins as they are, so the plugin carries its own manifest (`.antigravity-plugin/plugin.json`) and hooks (`hooks.json` at the plugin root). Install it by cloning the Antigravity build and pointing `agy` at the folder:
+
+```bash
+git clone https://github.com/Lakestead/didthework-antigravity.git
+agy plugin install ./didthework-antigravity
+```
+
+Remove it with `agy plugin uninstall didthework`. It was tested with `agy` 1.5.30.
 
 What differs from Claude Code:
 
