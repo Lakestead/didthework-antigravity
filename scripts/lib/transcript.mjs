@@ -26,6 +26,7 @@ import { cleanPersonText, classifyUserText, canonText } from './text.mjs';
 import { isCodexRollout, parseCodexRollout } from './codex.mjs';
 import { isGrokSession, parseGrokSession } from './grok.mjs';
 import { isAgySession, parseAgySession, agySubagentFiles } from './antigravity.mjs';
+import { fillOriginalFile, turnSnapshots } from './filecopies.mjs';
 
 export { cleanPersonText, classifyUserText, canonText };
 
@@ -215,6 +216,9 @@ export function parseTranscript(file, { sidechain = false, relayPrompts = null }
     const onlyAttachments = /^(\[(image|document) attached\]\s*)+$/.test(text);
     if (text && !(onlyAttachments && relayed.length)) out.push({ kind: 'person', t, text, cwd: r.cwd });
   }
+  // Edits whose pre-edit content Claude Code did not record: rebuilt from the copy the live hook kept
+  // after the edit, when it undoes to exactly one answer (filecopies.mjs, December 17, 2026).
+  fillOriginalFile(sessionId || path.basename(file, '.jsonl'), out);
   // The file a wiki tool call read or changed, from its result.
   const wiki = new Map(out.filter((x) => x.kind === 'tool_use' && (isWikiEdit(x.name) || isWikiRead(x.name))).map((x) => [x.id, x]));
   if (wiki.size) {
@@ -255,6 +259,9 @@ export function loadSession(sessionFile, { relayPrompts = null } = {}) {
   const main = parseTranscript(sessionFile, { relayPrompts });
   const records = main.records.map((r, i) => ({ ...r, seq: i }));
   let seq = records.length;
+  // Copies the live hook kept at each prompt and reply of this session, read as snapshots
+  // (filecopies.mjs, December 17, 2026).
+  if (main.sessionId) for (const r of turnSnapshots(main.sessionId)) records.push({ ...r, seq: seq++ });
   for (const sf of subagentFiles(sessionFile)) {
     const sub = parseTranscript(sf, { sidechain: true });
     for (const r of sub.records) {
@@ -278,7 +285,8 @@ const shellCache = new Map();
 export function shellTouch(rec, absPath) {
   if (rec.kind !== 'tool_use' || rec.name !== 'Bash') return null;
   const cmd = rec.input?.command;
-  if (typeof cmd !== 'string' || !cmd.includes(path.basename(absPath))) return null;
+  if (typeof cmd !== 'string') return null;
+  const named = cmd.includes(path.basename(absPath));
   const key = (rec.cwd || '') + '\0' + cmd;
   let r = shellCache.get(key);
   if (!r) {
@@ -286,9 +294,14 @@ export function shellTouch(rec, absPath) {
     if (shellCache.size > 5000) shellCache.clear();
     shellCache.set(key, r);
   }
-  const w = r.writes.filter((x) => x.path === absPath);
-  if (w.length) return { write: w[w.length - 1], maybe: false };
-  if (r.opaque) return { write: null, maybe: true };
+  if (named) {
+    const w = r.writes.filter((x) => x.path === absPath);
+    if (w.length) return { write: w[w.length - 1], maybe: false };
+    if (r.opaque) return { write: null, maybe: true };
+  }
+  // A command that may rewrite any file in the tree (a formatter, a git operation, a commit that
+  // runs hooks) counts for every file, named or not (December 17, 2026).
+  if (r.broad) return { write: null, maybe: true, broad: true };
   return null;
 }
 

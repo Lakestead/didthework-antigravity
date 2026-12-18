@@ -94,6 +94,65 @@ export function addedTokens(before, after) {
   return out;
 }
 
+// Comments a read of an outside document carries, removed (December 17, 2026). workspace-mcp's
+// markdown read puts anchored comments as footnotes ("[^c1]" after the words and "[^c1]: **Name**:
+// text" at the end, replies indented under it) and the rest in a "## Comments" section at the end.
+export function stripComments(text) {
+  const lines = String(text ?? '').split('\n');
+  const out = [];
+  let inNote = false;
+  for (const line of lines) {
+    if (/^#{1,3} Comments\s*$/.test(line)) break;
+    if (/^\[\^c\d+\]:/.test(line)) {
+      inNote = true;
+      continue;
+    }
+    // Any indented line under a footnote belongs to it (its replies, a wrapped line).
+    if (inNote && /^\s{2,}\S/.test(line)) continue;
+    inNote = false;
+    out.push(line.replace(/\[\^c\d+\]/g, ''));
+  }
+  return out.join('\n').replace(/\n+$/, '');
+}
+
+// A read in a loose form, so reads by different connectors (markdown and plain text) can be
+// compared: markdown marks, table rules and pipes, list markers and link targets are dropped,
+// spaces are folded and empty lines removed.
+export function looseText(text) {
+  return String(text ?? '')
+    .split('\n')
+    .map((l) =>
+      l
+        .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+        .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+        .replace(/^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/, '')
+        .replace(/\|/g, ' ')
+        .replace(/^\s*#{1,6}\s+/, '')
+        .replace(/^\s*>\s?/, '')
+        .replace(/^\s*([-*+•◦▪]|\d{1,3}[.)])\s+/, '')
+        .replace(/(\*\*|__|~~|`)/g, '')
+        .replace(/[\t  ]+/g, ' ')
+        .trim(),
+    )
+    .filter(Boolean)
+    .join('\n');
+}
+
+const isWordTok = (tok) => /[\p{L}\p{N}]/u.test(tok);
+export const wordCount = (s) => tokenize(String(s ?? '')).filter(isWordTok).length;
+export const wordChars = (s) => tokenize(String(s ?? '')).filter(isWordTok).join('').length;
+
+// Could a person have typed `words` words in `elapsedMs`? Text that appears faster than about
+// TYPING_WPM words a minute was pasted or written by something else, and counts for nobody
+// (decided by Karl Wirth, December 17, 2026). TYPING_SLACK words are always allowed, so a short
+// fix between two quick reads is never refused; an unknown time allows anything.
+export const TYPING_WPM = 120;
+export const TYPING_SLACK = 10;
+export function typedInTime(words, elapsedMs) {
+  if (!Number.isFinite(elapsedMs) || elapsedMs < 0) return true;
+  return words <= TYPING_SLACK + (TYPING_WPM * elapsedMs) / 60000;
+}
+
 // finalText: the exported text (normalized). inserts: [{t, text}] strings carried by the agent's
 // connector calls that created or changed the artifact. persons: [{t, text}] the person's messages.
 // handAdds: [text] added in hand edits seen between reads. lastRead: {text, clean} the agent's last
@@ -140,12 +199,22 @@ export function introducedFacts(persons, others) {
   return facts;
 }
 
-export function attributeApp({ finalText, inserts = [], persons = [], handAdds = [], lastRead = null, others = [] }) {
+// afterLastReadOk: false when the text added after the last read cannot be the person's (it
+// appeared faster than anyone types, or another account saved the document since; dtw.mjs
+// lastReadAddsOk).
+// The "## Slide <n>" line office.mjs puts before each slide of a .pptx is layout, so it is
+// credited to nobody (plugin 0.26.0). It is taken out of every text attributeApp compares, as a
+// line and as a run of tokens ("# # Slide 2").
+export function dropSlideHeads(s) {
+  return String(s ?? '').replace(/(^|\s)#\s?#\s+Slide\s+\d+(?=\s|$)/g, '$1');
+}
+
+export function attributeApp({ finalText, inserts = [], persons = [], handAdds = [], lastRead = null, others = [], afterLastReadOk = true }) {
   const finalToks = tokenize(String(finalText || ''));
   const finalLowAll = finalToks.map((x) => x.toLowerCase());
   const total = finalToks.reduce((s, x) => s + x.length, 0);
   const handSources = handAdds.map((text) => ({ t: -Infinity, text }));
-  if (lastRead?.clean && typeof lastRead.text === 'string') {
+  if (afterLastReadOk && lastRead?.clean && typeof lastRead.text === 'string') {
     for (const text of addedTokens(lastRead.text, String(finalText || ''))) handSources.push({ t: -Infinity, text });
   }
   // Compared without case: people often type in lower case what the doc capitalizes.
@@ -186,17 +255,44 @@ export function attributeApp({ finalText, inserts = [], persons = [], handAdds =
   return { drafting, traced, total, measured, reason };
 }
 
+// A connector write that carries the whole document (an upload of its full text, the usual way to
+// change a Word file in OneDrive or SharePoint) repeats the text the agent had just read. Only the
+// tokens it added beyond the agent's latest read before it count as the agent's; text that was
+// already in the document stays as the rest of the record shows it, or unknown (decided by Karl
+// Wirth, December 17, 2026). A write counts as a whole-document write when at least
+// WHOLE_DOC_SHARE of its NGRAM-word runs were in that read; any other write (an insert, a
+// replacement) is the agent's in full, as before.
+export const WHOLE_DOC_SHARE = 0.5;
+export function ownInsert(readText, s) {
+  if (typeof readText !== 'string' || !readText) return [s];
+  const st = lower(tokenize(String(s)));
+  if (st.length < NGRAM) return [s];
+  const rt = lower(tokenize(readText));
+  const grams = new Set();
+  for (let i = 0; i + NGRAM <= rt.length; i++) grams.add(gramKey(rt, i, NGRAM));
+  let hit = 0;
+  const n = st.length - NGRAM + 1;
+  for (let i = 0; i < n; i++) if (grams.has(gramKey(st, i, NGRAM))) hit++;
+  if (hit < WHOLE_DOC_SHARE * n) return [s];
+  return addedTokens(readText, String(s));
+}
+
 // The strings an agent call carried into the artifact: every string in its input except ids,
 // metadata (name, folder, sharing) and the text it looked for or replaced (find_text, old_text,
 // search, match), which is already in the document.
-const SKIP_KEY = /^((find|search|old|match|range|location|style|named_style|font|url|link|uri|mime|share|permission|folder)(_.*)?|type|op|operation_type|kind|index|start|end|start_index|end_index|color|user_google_email|.*_?id|ids|parents|name|title|new_name|new_title|trashed|starred|role|email)$/i;
+// Keys are compared in snake_case, so camelCase inputs (findText, containsText, sourceFormat from
+// Google's own servers) are read the same way (December 17, 2026). A path or a format names a
+// file, not text in the document.
+const SKIP_KEY = /^((find|search|old|match|contains|range|location|style|named_style|font|url|link|uri|mime|share|permission|folder|layout|predefined_layout)(_.*)?|.*mime.*|type|op|operation_type|kind|index|start|end|start_index|end_index|color|user_google_email|.*_?id|ids|parents|name|title|new_name|new_title|trashed|starred|role|email|action|mode|(file_|local_)?path|source_format|value_input_option|export_format|format)$/i;
+const skipKey = (key) => SKIP_KEY.test(snakeKey(key));
+const snakeKey = (k) => String(k).replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase();
 export function insertStrings(input) {
   const out = [];
   const walk = (v, key) => {
     if (typeof v === 'string') {
-      if (!SKIP_KEY.test(key) && /[\p{L}\p{N}]/u.test(v)) out.push(v);
+      if (!skipKey(key) && /[\p{L}\p{N}]/u.test(v)) out.push(v);
     } else if (Array.isArray(v)) for (const x of v) walk(x, key);
-    else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) walk(x, SKIP_KEY.test(key) && key !== '' ? key : k);
+    else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) walk(x, skipKey(key) && key !== '' ? key : k);
   };
   walk(input ?? {}, '');
   return out;
